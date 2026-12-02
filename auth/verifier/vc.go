@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/pilacorp/go-auth-sdk/auth/model"
@@ -123,7 +124,11 @@ func WithCheckRevocation() VerifyOpt {
 
 // WithSchemaValidation enables schema validation.
 // When enabled, validates the credential against its declared schema
-// using the credentialSchema field.
+// using the credentialSchema field. The schema type must be one
+// go-credential-sdk validates: JsonSchema (which the builder writes),
+// JsonSchemaValidator2018, or no type, which is validated as a JSON Schema.
+// A credential declaring another type is refused, since the credential SDK
+// skips a type it does not understand.
 func WithSchemaValidation() VerifyOpt {
 	return func(o *verifyOptions) {
 		o.isValidateSchema = true
@@ -221,82 +226,152 @@ func VCVerify(ctx context.Context, credential []byte, opts ...VerifyOpt) (*model
 		return nil, fmt.Errorf("failed to get credential contents: %w", err)
 	}
 
-	// Extract issuer, holder, and permissions
-	issuerDID, holderDID, schemaID, permissions, err := extractCredentialData(credData)
+	// Extract issuer, holder, schema, and permissions
+	fields, err := extractCredentialData(credData)
 	if err != nil {
 		return nil, fmt.Errorf("failed to extract credential data: %w", err)
 	}
 
+	if verifyOpts.isValidateSchema {
+		if err := requireValidatedSchemaType(fields.schemaType); err != nil {
+			return nil, err
+		}
+	}
+
 	// Verify schema ID if expected
 	if verifyOpts.schemaID != "" {
-		if schemaID != verifyOpts.schemaID {
+		if fields.schemaID != verifyOpts.schemaID {
 			return nil, fmt.Errorf("credential schema ID does not match expected value")
 		}
 	}
 
 	// Verify permissions if enabled
 	if verifyOpts.isVerifyPermissions {
-		if err := policy.ValidateStatements(permissions, *verifyOpts.specification); err != nil {
+		if err := policy.ValidateStatements(fields.permissions, *verifyOpts.specification); err != nil {
 			return nil, fmt.Errorf("permissions validation failed: %w", err)
 		}
 	}
 
 	return &model.VCVerifyResult{
-		IssuerDID:   issuerDID,
-		HolderDID:   holderDID,
-		Permissions: permissions,
+		IssuerDID:   fields.issuerDID,
+		HolderDID:   fields.holderDID,
+		Permissions: fields.permissions,
 	}, nil
 }
 
-// extractCredentialData extracts issuer DID, holder DID, and permissions from credential data.
-// It parses the credential JSON and extracts:
-//   - issuerDID: From the "issuer" field
-//   - holderDID: From credentialSubject.id
-//   - permissions: From credentialSubject.permissions (optional, returns empty slice if absent)
-//
-// credentialSubject must be an object with:
-//   - id: Required string field containing the holder DID
-//   - permissions: Optional field containing a list of Statement objects
-//
-// Permissions can be provided as:
-//   - An array of Statement objects directly
+// requireValidatedSchemaType refuses a credentialSchema type that
+// go-credential-sdk does not validate. That SDK skips such a schema, as
+// VC-JOSE-COSE §5.4 requires, so under WithSchemaValidation a credential
+// declaring one would pass with no schema checked. An absent or empty type is
+// validated as a JSON Schema there, so it is accepted.
+func requireValidatedSchemaType(schemaType string) error {
+	switch schemaType {
+	case "", "JsonSchema", "JsonSchemaValidator2018":
+		return nil
+	}
+	return fmt.Errorf("credentialSchema.type is not validated by go-credential-sdk: issue the credential with type JsonSchema")
+}
+
+// credentialFields holds what verification reads from the credential contents.
+type credentialFields struct {
+	issuerDID   string
+	holderDID   string
+	schemaID    string
+	schemaType  string
+	permissions []policy.Statement
+}
+
+// extractCredentialData extracts the issuer DID (issuer), the holder DID
+// (credentialSubject.id), the schema id and type (credentialSchema), and the
+// permissions (credentialSubject.permissions, an optional list of Statement
+// objects; empty when absent).
 //
 // Returns an error if the credential data is malformed or required fields are missing.
+func extractCredentialData(credData []byte) (credentialFields, error) {
+	if err := refuseCaseVariantMembers(credData); err != nil {
+		return credentialFields{}, err
+	}
 
-func extractCredentialData(credData []byte) (issuerDID, holderDID string, schemaID string, permissions []policy.Statement, err error) {
 	var cred model.CredentialData
-	if err = json.Unmarshal(credData, &cred); err != nil {
-		return "", "", "", nil, fmt.Errorf("failed to unmarshal credential: %w", err)
+	if err := json.Unmarshal(credData, &cred); err != nil {
+		return credentialFields{}, fmt.Errorf("failed to unmarshal credential: %w", err)
 	}
 
-	// Validate issuer
 	if cred.Issuer == "" {
-		return "", "", "", nil, fmt.Errorf("issuer must be a non-empty string")
+		return credentialFields{}, fmt.Errorf("issuer must be a non-empty string")
 	}
-	issuerDID = cred.Issuer
-
-	// Validate credentialSubject
 	if cred.CredentialSubject.ID == "" {
-		return "", "", "", nil, fmt.Errorf("credentialSubject.id must be a non-empty string")
+		return credentialFields{}, fmt.Errorf("credentialSubject.id must be a non-empty string")
 	}
-	holderDID = cred.CredentialSubject.ID
-
-	// Validate schema ID
 	if cred.CredentialSchema.ID == "" {
-		return "", "", "", nil, fmt.Errorf("credentialSchema.id must be a non-empty string")
+		return credentialFields{}, fmt.Errorf("credentialSchema.id must be a non-empty string")
 	}
-	schemaID = cred.CredentialSchema.ID
 
-	// Extract permissions if present
+	fields := credentialFields{
+		issuerDID:   cred.Issuer,
+		holderDID:   cred.CredentialSubject.ID,
+		schemaID:    cred.CredentialSchema.ID,
+		schemaType:  cred.CredentialSchema.Type,
+		permissions: []policy.Statement{},
+	}
 	if len(cred.CredentialSubject.Permissions) == 0 {
-		return issuerDID, holderDID, schemaID, []policy.Statement{}, nil
+		return fields, nil
 	}
-
-	if err = json.Unmarshal(cred.CredentialSubject.Permissions, &permissions); err != nil {
-		return "", "", "", nil, fmt.Errorf("failed to unmarshal permissions: %w", err)
+	if err := json.Unmarshal(cred.CredentialSubject.Permissions, &fields.permissions); err != nil {
+		return credentialFields{}, fmt.Errorf("failed to unmarshal permissions: %w", err)
 	}
+	return fields, nil
+}
 
-	return issuerDID, holderDID, schemaID, permissions, nil
+// refuseCaseVariantMembers refuses a member whose name matches one that
+// extractCredentialData reads only up to letter case. encoding/json matches
+// names case-insensitively, Unicode folds included ("permiſſions"), and keeps
+// the last match, while go-credential-sdk validates the exact member. A
+// credential carrying both would have its schema checked on one member and
+// its login data read from the other. The names mirror the json tags of
+// model.CredentialData and policy.Statement.
+func refuseCaseVariantMembers(credData []byte) error {
+	var doc map[string]any
+	if err := json.Unmarshal(credData, &doc); err != nil {
+		return fmt.Errorf("failed to unmarshal credential: %w", err)
+	}
+	if err := exactMembers(doc, "credential", "issuer", "credentialSchema", "credentialSubject"); err != nil {
+		return err
+	}
+	if schema, ok := doc["credentialSchema"].(map[string]any); ok {
+		if err := exactMembers(schema, "credentialSchema", "id", "type"); err != nil {
+			return err
+		}
+	}
+	subject, ok := doc["credentialSubject"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	if err := exactMembers(subject, "credentialSubject", "id", "permissions"); err != nil {
+		return err
+	}
+	statements, _ := subject["permissions"].([]any)
+	for _, s := range statements {
+		if statement, ok := s.(map[string]any); ok {
+			if err := exactMembers(statement, "credentialSubject.permissions", "effect", "actions", "resources", "conditions"); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// exactMembers returns an error when obj has a member that differs from one of
+// names only in letter case. The member is not echoed: it is attacker input.
+func exactMembers(obj map[string]any, where string, names ...string) error {
+	for key := range obj {
+		for _, name := range names {
+			if key != name && strings.EqualFold(key, name) {
+				return fmt.Errorf("%s has a member that differs from %q only in letter case", where, name)
+			}
+		}
+	}
+	return nil
 }
 
 // buildCredentialOptions converts auth SDK verification options to credential SDK options.

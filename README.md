@@ -388,7 +388,7 @@ result, err := verifier.VCVerify(
 	[]byte(credentialToken),
 	verifier.WithVerifyProof(),                  // enable signature verification
 	verifier.WithCheckExpiration(),              // check validity period
-	verifier.WithSchemaValidation(),             // validate against schema
+	verifier.WithSchemaValidation(),             // validate against schema (type JsonSchema, JsonSchemaValidator2018 or none)
 	verifier.WithCheckRevocation(),              // (optional) check status/revocation
 	verifier.WithVerifySchemaID("https://example.com/schema/v1"), // expect correct schema ID
 	verifier.WithDIDBaseURL("https://api.ndadid.vn/api/v1/did"), // URL to resolve DID document
