@@ -266,7 +266,8 @@ func TestExtractCredentialData_WithPermissions(t *testing.T) {
 		permissions,
 	)
 
-	issuerDID, holderDID, _, extractedPerms, err := extractCredentialData(credJSON)
+	fields, err := extractCredentialData(credJSON)
+	issuerDID, holderDID, extractedPerms := fields.issuerDID, fields.holderDID, fields.permissions
 	if err != nil {
 		t.Fatalf("extractCredentialData() error = %v", err)
 	}
@@ -294,7 +295,8 @@ func TestExtractCredentialData_WithoutPermissions(t *testing.T) {
 		"did:example:holder",
 	)
 
-	issuerDID, holderDID, _, extractedPerms, err := extractCredentialData(credJSON)
+	fields, err := extractCredentialData(credJSON)
+	issuerDID, holderDID, extractedPerms := fields.issuerDID, fields.holderDID, fields.permissions
 	if err != nil {
 		t.Fatalf("extractCredentialData() error = %v", err)
 	}
@@ -318,7 +320,7 @@ func TestExtractCredentialData_MissingIssuer(t *testing.T) {
 		"did:example:holder",
 	)
 
-	_, _, _, _, err := extractCredentialData(credJSON)
+	_, err := extractCredentialData(credJSON)
 	if err == nil {
 		t.Error("extractCredentialData() should return error for missing issuer")
 	}
@@ -330,7 +332,7 @@ func TestExtractCredentialData_MissingCredentialSubject(t *testing.T) {
 	}
 	credJSON, _ := json.Marshal(cred)
 
-	_, _, _, _, err := extractCredentialData(credJSON)
+	_, err := extractCredentialData(credJSON)
 	if err == nil {
 		t.Error("extractCredentialData() should return error for missing credentialSubject")
 	}
@@ -359,7 +361,8 @@ func TestExtractCredentialData_PermissionsAsPolicy(t *testing.T) {
 	}
 	credJSON, _ := json.Marshal(cred)
 
-	_, _, _, extractedPerms, err := extractCredentialData(credJSON)
+	fields, err := extractCredentialData(credJSON)
+	extractedPerms := fields.permissions
 	if err != nil {
 		t.Fatalf("extractCredentialData() error = %v", err)
 	}
@@ -752,5 +755,86 @@ func TestVerify_WithSchemaLoader(t *testing.T) {
 	}
 	if calls == 0 {
 		t.Fatalf("schemaLoader was not called")
+	}
+}
+
+// go-credential-sdk skips a credentialSchema type it does not understand
+// (VC-JOSE-COSE §5.4), so WithSchemaValidation must refuse such a type itself,
+// or the credential passes with no schema checked.
+func TestVCVerify_SchemaValidationRefusesUnvalidatedType(t *testing.T) {
+	ctx := context.Background()
+	loader := WithSchemaLoader(func(string) ([]byte, error) { return []byte(`{"type":"object"}`), nil })
+	withType := func(typ interface{}) []byte {
+		var cred map[string]interface{}
+		_ = json.Unmarshal(createTestCredentialJSON("did:example:issuer", "did:example:holder", []policy.Statement{{
+			Effect:    policy.EffectAllow,
+			Actions:   []policy.Action{policy.NewAction("Issuer:Create")},
+			Resources: []policy.Resource{policy.NewResource(policy.ResourceObjectIssuer)},
+		}}), &cred)
+		schema := map[string]interface{}{"id": "https://example.com/schema/v1"}
+		if typ != nil {
+			schema["type"] = typ
+		}
+		cred["credentialSchema"] = schema
+		b, _ := json.Marshal(cred)
+		return b
+	}
+
+	for _, typ := range []interface{}{"JsonSchema", "JsonSchemaValidator2018", "", nil} {
+		if _, err := VCVerify(ctx, withType(typ), WithSchemaValidation(), loader); err != nil {
+			t.Errorf("type %v: VCVerify() error = %v, want nil", typ, err)
+		}
+	}
+	for _, typ := range []string{"UnknownSchemaType", "https://www.w3.org/2018/credentials#JsonSchema"} {
+		_, err := VCVerify(ctx, withType(typ), WithSchemaValidation(), loader)
+		if err == nil || !strings.Contains(err.Error(), "credentialSchema.type is not validated by go-credential-sdk") {
+			t.Errorf("type %q: VCVerify() error = %v, want the schema type refused", typ, err)
+		}
+	}
+	if _, err := VCVerify(ctx, withType("UnknownSchemaType")); err != nil {
+		t.Errorf("without WithSchemaValidation: VCVerify() error = %v, want nil", err)
+	}
+}
+
+func TestVCVerify_RefusesCaseVariantMembers(t *testing.T) {
+	ctx := context.Background()
+	loader := WithSchemaLoader(func(string) ([]byte, error) { return []byte(`{"type":"object"}`), nil })
+	build := func(mutate func(cred, subject, statement map[string]interface{})) []byte {
+		var cred map[string]interface{}
+		_ = json.Unmarshal(createTestCredentialJSON("did:example:issuer", "did:example:holder", []policy.Statement{{
+			Effect:    policy.EffectAllow,
+			Actions:   []policy.Action{policy.NewAction("Issuer:Create")},
+			Resources: []policy.Resource{policy.NewResource(policy.ResourceObjectIssuer)},
+		}}), &cred)
+		subject := cred["credentialSubject"].(map[string]interface{})
+		statement := subject["permissions"].([]interface{})[0].(map[string]interface{})
+		mutate(cred, subject, statement)
+		b, _ := json.Marshal(cred)
+		return b
+	}
+
+	if _, err := VCVerify(ctx, build(func(_, _, _ map[string]interface{}) {}), WithSchemaValidation(), loader); err != nil {
+		t.Fatalf("control: VCVerify() error = %v, want nil", err)
+	}
+	cases := map[string]func(cred, subject, statement map[string]interface{}){
+		"lowercase credentialschema hides an unvalidated type": func(cred, _, _ map[string]interface{}) {
+			cred["credentialSchema"] = map[string]interface{}{"id": "https://example.com/schema/v1", "type": "Foo"}
+			cred["credentialschema"] = map[string]interface{}{"id": "https://example.com/schema/v1", "type": "JsonSchema"}
+		},
+		"lowercase credentialsubject replaces the holder": func(cred, _, _ map[string]interface{}) {
+			cred["credentialsubject"] = map[string]interface{}{"id": "did:example:other"}
+		},
+		"long-s permissions replaces the permissions": func(_, subject, _ map[string]interface{}) {
+			subject["permiſſions"] = []interface{}{}
+		},
+		"case variant inside a statement": func(_, _, statement map[string]interface{}) {
+			statement["Effect"] = "deny"
+		},
+	}
+	for name, mutate := range cases {
+		_, err := VCVerify(ctx, build(mutate), WithSchemaValidation(), loader)
+		if err == nil || !strings.Contains(err.Error(), "only in letter case") {
+			t.Errorf("%s: VCVerify() error = %v, want a case-variant member refused", name, err)
+		}
 	}
 }
